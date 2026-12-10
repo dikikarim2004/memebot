@@ -1,0 +1,21 @@
+[Unit]
+Description=Memecoin Telegram Trading Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=memebot
+WorkingDirectory=/opt/memebot
+EnvironmentFile=/opt/memebot/.env
+ExecStart=/opt/memebot/memebot
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/memebot/data
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

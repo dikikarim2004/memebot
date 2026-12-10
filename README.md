@@ -13,8 +13,15 @@ Ditulis dengan **standard library Go saja** (tanpa dependensi pihak ketiga). But
 
 **Dry run** memakai alur yang sama persis; hanya eksekusinya berupa quote Jupiter (fee & price impact sudah termasuk), tanpa transaksi.
 
-## Perintah Telegram
-`/status` `/positions` `/trades` `/pause` `/resume` `/sell <mint>` `/sellall` `/help`
+## Kontrol lewat Telegram
+Tombol menetap di footer chat: **Status, Posisi, Trades, Pause, Resume, Jual Semua, Konfigurasi, Wallet, Bantuan**. Perintah teks tetap berfungsi: `/status` `/positions` `/trades` `/pause` `/resume` `/sell <mint>` `/sellall` `/config` `/wallet` `/cancel` `/help`.
+
+**⚙️ Konfigurasi**: 15 parameter filter & risiko (MIN_LIQUIDITY_USD … MIN_SOL_RESERVE) bisa diubah langsung, berlaku tanpa restart. Nilai divalidasi dengan aturan yang sama seperti saat start. Perubahan disimpan di `data/settings.json` dan menimpa nilai `.env`. Tombol **Reset ke nilai .env** menghapus semua override.
+
+**👛 Wallet**: import wallet dengan format `<nama> <private_key_base58>`. Pesan berisi private key langsung dihapus dari chat. Key disimpan terenkripsi AES-256-GCM di `data/wallets.json` dengan kunci dari `WALLET_ENC_KEY`. Wallet dari `WALLET_PRIVATE_KEY` (jika ada) tampil sebagai `env` dan tidak bisa dihapus dari Telegram.
+- Pembelian baru memakai wallet aktif.
+- Posisi terbuka selalu dijual dari wallet yang membelinya (posisi lama sebelum update ini = wallet `env`).
+- Wallet aktif atau yang masih punya posisi terbuka tidak bisa dihapus.
 
 ## Deploy di VPS
 ```bash
@@ -27,6 +34,8 @@ sudo cp deploy/memebot.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now memebot
 journalctl -u memebot -f
 ```
+Untuk fitur import wallet, tambahkan `WALLET_ENC_KEY` di `.env` (contoh membuat: `openssl rand -base64 32`).
+
 Pastikan juga: **IP VPS terdaftar di whitelist API key GMGN**, dan jam VPS sinkron (`timedatectl set-ntp true`) karena GMGN menolak timestamp di luar ±5 detik.
 
 ## WAJIB diverifikasi sebelum MODE=live

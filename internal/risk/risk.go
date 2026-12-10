@@ -35,8 +35,8 @@ func DailyLossSOL(s *store.State, c *config.Config, now time.Time) float64 {
 	day := now.In(c.Timezone).Format("2006-01-02")
 	pnl := s.RealizedPnLOn(day, c.Timezone)
 	for _, p := range s.Positions {
-		if p.LastValue > 0 && p.LastValue < p.CostLamports {
-			pnl -= int64(p.CostLamports - p.LastValue)
+		if b := p.Basis(); p.LastValue > 0 && p.LastValue < b {
+			pnl -= int64(b - p.LastValue)
 		}
 	}
 	if pnl >= 0 {

@@ -53,7 +53,6 @@ type admin struct {
 	rpc  *solana.RPC
 	wl   *wallets.Manager
 	tg   *telegram.Bot
-	mode string
 
 	mu      sync.Mutex
 	pending string // key config yang ditunggu nilainya, atau pendImport
@@ -183,6 +182,13 @@ func (a *admin) onCallback(cb telegram.Callback) {
 			return
 		}
 		a.configCallback(cb, parts[1])
+	case "cfgmode":
+		a.confirmLive(cb)
+	case "stg":
+		if len(parts) < 2 {
+			return
+		}
+		a.stageCallback(cb, parts[1])
 	case "cfgreset":
 		if err := a.conf.Reset(); err != nil {
 			a.tg.AnswerCallback(cb.ID, "Gagal: "+err.Error())
@@ -226,7 +232,7 @@ func (a *admin) status() string {
 	a.st.View(func(s *store.State) {
 		day := now.In(cfg.Timezone).Format("2006-01-02")
 		fmt.Fprintf(&b, "Mode: %s | Pause: %v\nPosisi: %d/%d\nPnL realisasi hari ini: %+.4f SOL\nRugi harian (incl. floating): %.4f / %.4f SOL",
-			strings.ToUpper(a.mode), s.Paused, len(s.Positions), cfg.MaxOpenPositions,
+			strings.ToUpper(cfg.Mode), s.Paused, len(s.Positions), cfg.MaxOpenPositions,
 			float64(s.RealizedPnLOn(day, cfg.Timezone))/1e9, risk.DailyLossSOL(s, cfg, now), cfg.DailyMaxLossSOL)
 		if s.HaltDay == day {
 			b.WriteString("\n⛔ Batas rugi harian tercapai, beli dihentikan sampai besok.")
@@ -291,8 +297,13 @@ func (a *admin) trades() string {
 
 func display(f *config.Field, c *config.Config) string {
 	v := f.Get(c)
-	if f.Kind == config.KSOL {
+	switch {
+	case f.Kind == config.KSOL:
 		v += " SOL"
+	case f.Kind == config.KStages && v == "":
+		v = "nonaktif (pakai trending)"
+	case f.Key == "FEED_INTERVAL" && v == "0s":
+		v = "nonaktif"
 	}
 	return v
 }
@@ -338,6 +349,22 @@ func (a *admin) configCallback(cb telegram.Callback, key string) {
 	f := config.FieldByKey(key)
 	if f == nil {
 		a.tg.AnswerCallback(cb.ID, "Key tidak dikenal")
+		return
+	}
+	if key == "DRY_RUN" && a.conf.Get().Mode == "dry" {
+		// Pindah ke LIVE (transaksi nyata) butuh konfirmasi.
+		a.tg.AnswerCallback(cb.ID, "")
+		if a.wl.Active() == nil {
+			a.tg.Send("❌ Tidak bisa pindah ke LIVE: belum ada wallet aktif. Import wallet lewat menu 👛 Wallet.")
+			return
+		}
+		a.tg.SendMarkup("⚠️ Pindah ke mode LIVE? Pembelian berikutnya memakai SOL sungguhan dari wallet aktif:\n"+a.wl.Active().Pub,
+			telegram.Inline([]telegram.Btn{{Text: "✅ Ya, LIVE", Data: "cfgmode:live"}, {Text: "✖️ Batal", Data: "cancel"}}))
+		return
+	}
+	if f.Kind == config.KStages {
+		a.tg.AnswerCallback(cb.ID, "")
+		a.tg.SendMarkup(a.stageText(), a.stageMarkup())
 		return
 	}
 	if f.Kind == config.KBool {
@@ -481,4 +508,88 @@ func (a *admin) doImport(m telegram.Message) {
 		return
 	}
 	a.tg.SendMarkup("✅ Wallet "+f[0]+" diimport: "+pub+warn+"\n\n"+a.walletText(), a.walletMarkup())
+}
+
+// ---------------- mode live ----------------
+
+func (a *admin) confirmLive(cb telegram.Callback) {
+	if a.wl.Active() == nil {
+		a.tg.AnswerCallback(cb.ID, "Belum ada wallet aktif")
+		return
+	}
+	if err := a.conf.Set("DRY_RUN", "false"); err != nil {
+		a.tg.AnswerCallback(cb.ID, "Gagal")
+		a.tg.Edit(cb.MsgID, "❌ "+err.Error(), nil)
+		return
+	}
+	a.tg.AnswerCallback(cb.ID, "Mode LIVE aktif")
+	a.tg.Edit(cb.MsgID, "🔴 Mode LIVE aktif. Wallet: "+a.wl.Active().Pub+"\nPosisi DRY yang masih terbuka tetap ditutup secara simulasi.", nil)
+}
+
+// ---------------- stage GMGN ----------------
+
+func (a *admin) stageText() string {
+	cur := a.conf.Get().GMGNStages
+	txt := "Stage GMGN (sumber kandidat dari /v1/trenches). Ketuk untuk memilih/membatalkan.\n" +
+		"Tanpa pilihan = memakai GMGN trending (perilaku lama).\n\nAktif: "
+	if len(cur) == 0 {
+		return txt + "nonaktif (trending)"
+	}
+	return txt + strings.Join(cur, ", ")
+}
+
+func (a *admin) stageMarkup() map[string]any {
+	on := map[string]bool{}
+	for _, s := range a.conf.Get().GMGNStages {
+		on[s] = true
+	}
+	var rows [][]telegram.Btn
+	for _, s := range config.Stages {
+		mark := "▫️ "
+		if on[s] {
+			mark = "✅ "
+		}
+		rows = append(rows, []telegram.Btn{{Text: mark + s, Data: "stg:" + s}})
+	}
+	rows = append(rows, []telegram.Btn{{Text: "Semua", Data: "stg:#all"}, {Text: "Nonaktif (trending)", Data: "stg:#none"}})
+	return telegram.Inline(rows...)
+}
+
+func (a *admin) stageCallback(cb telegram.Callback, st string) {
+	cur := a.conf.Get().GMGNStages
+	var next []string
+	switch st {
+	case "#all":
+		next = config.Stages
+	case "#none":
+		next = nil
+	default:
+		found := false
+		for _, s := range cur {
+			if s == st {
+				found = true
+				continue
+			}
+			next = append(next, s)
+		}
+		if !found {
+			next = append(next, st)
+		}
+		// Urutkan sesuai urutan baku agar tampilan konsisten.
+		ordered := []string{}
+		for _, s := range config.Stages {
+			for _, n := range next {
+				if n == s {
+					ordered = append(ordered, s)
+				}
+			}
+		}
+		next = ordered
+	}
+	if err := a.conf.Set("GMGN_STAGES", strings.Join(next, ",")); err != nil {
+		a.tg.AnswerCallback(cb.ID, "Gagal: "+err.Error())
+		return
+	}
+	a.tg.AnswerCallback(cb.ID, "Tersimpan")
+	a.tg.Edit(cb.MsgID, a.stageText(), a.stageMarkup())
 }

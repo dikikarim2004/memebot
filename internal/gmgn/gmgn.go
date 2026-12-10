@@ -88,6 +88,7 @@ func (c *Client) do(ctx context.Context, method, path string, q url.Values, body
 type Token struct {
 	Address string
 	Symbol  string
+	Stage   string // diisi bila berasal dari trenches
 	Raw     map[string]any
 }
 
@@ -149,4 +150,49 @@ func (c *Client) Security(ctx context.Context, address string) (map[string]any, 
 		return nil, err
 	}
 	return m, nil
+}
+
+// Trenches: POST /v1/trenches?chain=sol. Format body & kunci respons mengikuti
+// gmgn-cli resmi (buildTrenchesBody): {"version":"v2", "<stage>":{filters,
+// launchpad_platform_v2, limit}}; respons data.new_creation, data.pump
+// (= near_completion), data.completed.
+func (c *Client) Trenches(ctx context.Context, stages []string) ([]Token, error) {
+	body := map[string]any{"version": "v2"}
+	for _, st := range stages {
+		body[st] = map[string]any{
+			"filters":               []string{"offchain", "onchain"},
+			"launchpad_platform_v2": true,
+			"limit":                 80,
+		}
+	}
+	q := url.Values{}
+	q.Set("chain", "sol")
+	data, err := c.do(ctx, "POST", "/v1/trenches", q, body)
+	if err != nil {
+		return nil, err
+	}
+	var groups map[string]json.RawMessage
+	if err := json.Unmarshal(data, &groups); err != nil {
+		return nil, err
+	}
+	respKey := map[string]string{"new_creation": "new_creation", "near_completion": "pump", "completed": "completed"}
+	var out []Token
+	seen := map[string]bool{}
+	for _, st := range stages {
+		raw, ok := groups[respKey[st]]
+		if !ok {
+			continue
+		}
+		var v any
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, fmt.Errorf("trenches %s: %w", st, err)
+		}
+		var toks []Token
+		collectTokens(v, &toks, seen)
+		for i := range toks {
+			toks[i].Stage = st
+		}
+		out = append(out, toks...)
+	}
+	return out, nil
 }

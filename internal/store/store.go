@@ -16,6 +16,7 @@ type Position struct {
 	Mode          string    `json:"mode"`
 	Wallet        string    `json:"wallet,omitempty"` // kosong = wallet .env (posisi lama)
 	CostLamports  uint64    `json:"cost_lamports"`
+	SwapLamports  uint64    `json:"swap_lamports,omitempty"` // SOL yang benar-benar di-swap (dasar TP/SL)
 	TokenAmount   string    `json:"token_amount"`
 	OpenedAt      time.Time `json:"opened_at"`
 	BuySig        string    `json:"buy_sig,omitempty"`
@@ -24,6 +25,15 @@ type Position struct {
 	SellFailures  int       `json:"sell_failures"`
 	SellBlocked   bool      `json:"sell_blocked"`
 	PendingReason string    `json:"pending_reason,omitempty"`
+}
+
+// Basis: dasar perhitungan TP/SL = SOL yang di-swap, tanpa fee & rent token account.
+// Posisi lama (sebelum field ini ada) memakai CostLamports.
+func (p *Position) Basis() uint64 {
+	if p.SwapLamports > 0 {
+		return p.SwapLamports
+	}
+	return p.CostLamports
 }
 
 type Trade struct {

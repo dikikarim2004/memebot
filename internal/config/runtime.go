@@ -125,6 +125,16 @@ func (c *Config) ValidateTrading() error {
 		return errors.New("MAX_AGE_MINUTES harus lebih besar dari MIN_AGE_MINUTES (dan tidak negatif)")
 	case c.MinLiquidityUSD < 0 || c.MinVolume5mUSD < 0 || c.MaxRugcheckScore < 0 || c.MaxRoundTripLoss < 0:
 		return errors.New("nilai tidak boleh negatif")
+	case c.MaxTop10HolderPct < 0 || c.MaxTop10HolderPct > 100:
+		return errors.New("MAX_TOP10_HOLDER_PCT harus 0–100 (100 = nonaktif)")
+	case c.MinLPLockedPct < 0 || c.MinLPLockedPct > 100:
+		return errors.New("MIN_LP_LOCKED_PCT harus 0–100 (0 = nonaktif)")
+	case c.MaxInsiders < -1:
+		return errors.New("MAX_INSIDERS minimal -1 (-1 = nonaktif)")
+	case c.FeedInterval != 0 && c.FeedInterval < time.Minute:
+		return errors.New("FEED_INTERVAL minimal 1m, atau 0 untuk nonaktif")
+	case c.Mode == "live" && c.RPCURL == "":
+		return errors.New("mode live butuh SOLANA_RPC_URL di .env")
 	}
 	return nil
 }
@@ -136,8 +146,34 @@ const (
 	KInt
 	KBool
 	KDur
-	KSOL // input/tampilan dalam SOL, disimpan sebagai lamports
+	KSOL    // input/tampilan dalam SOL, disimpan sebagai lamports
+	KStages // daftar stage GMGN, dipilih lewat tombol
 )
+
+// Stages: nama stage GMGN trenches yang valid (sesuai gmgn-cli `market trenches --type`).
+var Stages = []string{"new_creation", "near_completion", "completed"}
+
+// ParseStages menerima daftar dipisah koma; string kosong = nonaktif (pakai trending).
+func ParseStages(s string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	for _, p := range strings.Split(s, ",") {
+		p = strings.TrimSpace(p)
+		if p == "" || seen[p] {
+			continue
+		}
+		ok := false
+		for _, v := range Stages {
+			ok = ok || v == p
+		}
+		if !ok {
+			return nil, fmt.Errorf("GMGN_STAGES: stage tidak dikenal %q (pilihan: %s)", p, strings.Join(Stages, ", "))
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out, nil
+}
 
 type Field struct {
 	Key   string
@@ -160,6 +196,8 @@ func (f *Field) Get(c *Config) string {
 		return v.String()
 	case uint64: // lamports
 		return strconv.FormatFloat(float64(v)/1e9, 'f', -1, 64)
+	case []string:
+		return strings.Join(v, ",")
 	}
 	return ""
 }
@@ -196,6 +234,12 @@ func (f *Field) Set(c *Config, s string) error {
 			return fmt.Errorf("%s harus angka SOL ≥ 0", f.Key)
 		}
 		f.set(c, uint64(v*1e9))
+	case KStages:
+		v, err := ParseStages(s)
+		if err != nil {
+			return err
+		}
+		f.set(c, v)
 	}
 	return nil
 }
@@ -211,6 +255,15 @@ func FieldByKey(k string) *Field {
 
 // Editable: daftar parameter yang boleh diubah admin lewat Telegram.
 var Editable = []Field{
+	{Key: "DRY_RUN", Label: "Dry run", Kind: KBool,
+		get: func(c *Config) any { return c.Mode == "dry" },
+		set: func(c *Config, v any) {
+			if v.(bool) {
+				c.Mode = "dry"
+			} else {
+				c.Mode = "live"
+			}
+		}},
 	{Key: "MIN_LIQUIDITY_USD", Label: "Min likuiditas (USD)", Kind: KFloat, Hint: "15000",
 		get: func(c *Config) any { return c.MinLiquidityUSD }, set: func(c *Config, v any) { c.MinLiquidityUSD = v.(float64) }},
 	{Key: "MIN_VOLUME_5M_USD", Label: "Min volume 5m (USD)", Kind: KFloat, Hint: "5000",
@@ -227,6 +280,20 @@ var Editable = []Field{
 		get: func(c *Config) any { return c.RequireGMGNSec }, set: func(c *Config, v any) { c.RequireGMGNSec = v.(bool) }},
 	{Key: "MAX_ROUNDTRIP_LOSS_PCT", Label: "Max rugi round-trip (%)", Kind: KFloat, Hint: "10",
 		get: func(c *Config) any { return c.MaxRoundTripLoss }, set: func(c *Config, v any) { c.MaxRoundTripLoss = v.(float64) }},
+	{Key: "REQUIRE_MINT_AUTH_DISABLED", Label: "Wajib mint authority off", Kind: KBool,
+		get: func(c *Config) any { return c.RequireMintDisabled }, set: func(c *Config, v any) { c.RequireMintDisabled = v.(bool) }},
+	{Key: "REQUIRE_FREEZE_AUTH_DISABLED", Label: "Wajib freeze authority off", Kind: KBool,
+		get: func(c *Config) any { return c.RequireFreezeDisabled }, set: func(c *Config, v any) { c.RequireFreezeDisabled = v.(bool) }},
+	{Key: "MAX_TOP10_HOLDER_PCT", Label: "Max top 10 holder (%)", Kind: KFloat, Hint: "15 (100 = nonaktif)",
+		get: func(c *Config) any { return c.MaxTop10HolderPct }, set: func(c *Config, v any) { c.MaxTop10HolderPct = v.(float64) }},
+	{Key: "MIN_LP_LOCKED_PCT", Label: "Min LP locked (%)", Kind: KFloat, Hint: "90 (0 = nonaktif)",
+		get: func(c *Config) any { return c.MinLPLockedPct }, set: func(c *Config, v any) { c.MinLPLockedPct = v.(float64) }},
+	{Key: "MAX_INSIDERS", Label: "Max insiders", Kind: KInt, Hint: "0 (-1 = nonaktif)",
+		get: func(c *Config) any { return c.MaxInsiders }, set: func(c *Config, v any) { c.MaxInsiders = v.(int) }},
+	{Key: "GMGN_STAGES", Label: "Stage GMGN", Kind: KStages,
+		get: func(c *Config) any { return c.GMGNStages }, set: func(c *Config, v any) { c.GMGNStages = v.([]string) }},
+	{Key: "FEED_INTERVAL", Label: "Interval feed screening", Kind: KDur, Hint: "5m (0s = nonaktif)",
+		get: func(c *Config) any { return c.FeedInterval }, set: func(c *Config, v any) { c.FeedInterval = v.(time.Duration) }},
 	{Key: "SOL_PER_POSITION", Label: "SOL per posisi", Kind: KSOL, Hint: "0.02",
 		get: func(c *Config) any { return c.SOLPerPositionLamports }, set: func(c *Config, v any) { c.SOLPerPositionLamports = v.(uint64) }},
 	{Key: "MAX_OPEN_POSITIONS", Label: "Max posisi terbuka", Kind: KInt, Hint: "3",
@@ -235,6 +302,8 @@ var Editable = []Field{
 		get: func(c *Config) any { return c.TakeProfitPct }, set: func(c *Config, v any) { c.TakeProfitPct = v.(float64) }},
 	{Key: "STOP_LOSS_PCT", Label: "Stop loss (%)", Kind: KFloat, Hint: "25",
 		get: func(c *Config) any { return c.StopLossPct }, set: func(c *Config, v any) { c.StopLossPct = v.(float64) }},
+	{Key: "STOP_LOSS_ENABLED", Label: "Stop loss aktif", Kind: KBool,
+		get: func(c *Config) any { return c.StopLossEnabled }, set: func(c *Config, v any) { c.StopLossEnabled = v.(bool) }},
 	{Key: "MAX_HOLD_DURATION", Label: "Max lama hold", Kind: KDur, Hint: "2h",
 		get: func(c *Config) any { return c.MaxHoldDuration }, set: func(c *Config, v any) { c.MaxHoldDuration = v.(time.Duration) }},
 	{Key: "DAILY_MAX_LOSS_SOL", Label: "Max rugi harian (SOL)", Kind: KFloat, Hint: "0.1",

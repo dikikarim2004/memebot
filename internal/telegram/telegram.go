@@ -22,32 +22,111 @@ func (b *Bot) api(method string) string {
 	return "https://api.telegram.org/bot" + b.Token + "/" + method
 }
 
-func (b *Bot) Send(text string) {
+func (b *Bot) call(method string, body map[string]any, out any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	body := map[string]any{"chat_id": b.ChatID, "text": text, "disable_web_page_preview": true}
-	if err := httpx.Do(ctx, "POST", b.api("sendMessage"), nil, body, nil); err != nil {
-		log.Printf("telegram send: %v", err)
+	err := httpx.Do(ctx, "POST", b.api(method), nil, body, out)
+	if err != nil {
+		log.Printf("telegram %s: %v", method, err)
 	}
+	return err
+}
+
+// Send dipakai untuk notifikasi engine (tanpa keyboard).
+func (b *Bot) Send(text string) {
+	b.SendMarkup(text, nil)
+}
+
+// SendMarkup mengirim pesan dengan reply_markup (reply keyboard footer atau inline keyboard).
+func (b *Bot) SendMarkup(text string, markup any) {
+	body := map[string]any{"chat_id": b.ChatID, "text": text, "disable_web_page_preview": true}
+	if markup != nil {
+		body["reply_markup"] = markup
+	}
+	b.call("sendMessage", body, nil)
+}
+
+// Edit mengganti teks & inline keyboard pesan yang sudah ada (dipakai menu inline).
+func (b *Bot) Edit(msgID int64, text string, markup any) {
+	body := map[string]any{"chat_id": b.ChatID, "message_id": msgID, "text": text, "disable_web_page_preview": true}
+	if markup != nil {
+		body["reply_markup"] = markup
+	}
+	b.call("editMessageText", body, nil)
+}
+
+func (b *Bot) Delete(msgID int64) error {
+	return b.call("deleteMessage", map[string]any{"chat_id": b.ChatID, "message_id": msgID}, nil)
+}
+
+func (b *Bot) AnswerCallback(id, text string) {
+	b.call("answerCallbackQuery", map[string]any{"callback_query_id": id, "text": text}, nil)
+}
+
+// ---- Markup helper ----
+
+type Btn struct {
+	Text string `json:"text"`
+	Data string `json:"callback_data,omitempty"`
+}
+
+func Inline(rows ...[]Btn) map[string]any {
+	return map[string]any{"inline_keyboard": rows}
+}
+
+// ReplyKeyboard membuat keyboard footer yang menetap di bawah kolom chat.
+func ReplyKeyboard(rows [][]string) map[string]any {
+	kb := make([][]map[string]string, len(rows))
+	for i, r := range rows {
+		for _, t := range r {
+			kb[i] = append(kb[i], map[string]string{"text": t})
+		}
+	}
+	return map[string]any{"keyboard": kb, "resize_keyboard": true, "is_persistent": true}
+}
+
+// ---- Polling ----
+
+type Message struct {
+	ID   int64
+	Text string
+}
+
+type Callback struct {
+	ID    string
+	Data  string
+	MsgID int64
 }
 
 type update struct {
 	UpdateID int64 `json:"update_id"`
 	Message  *struct {
-		Chat struct {
+		MessageID int64 `json:"message_id"`
+		Chat      struct {
 			ID int64 `json:"id"`
 		} `json:"chat"`
 		Text string `json:"text"`
 	} `json:"message"`
+	CallbackQuery *struct {
+		ID      string `json:"id"`
+		Data    string `json:"data"`
+		Message *struct {
+			MessageID int64 `json:"message_id"`
+			Chat      struct {
+				ID int64 `json:"id"`
+			} `json:"chat"`
+		} `json:"message"`
+	} `json:"callback_query"`
 }
 
-// Poll membaca perintah; handler mengembalikan teks balasan.
-func (b *Bot) Poll(ctx context.Context, handler func(cmd string, args []string) string) {
+// Poll membaca pesan teks & tombol inline dari chat admin saja.
+func (b *Bot) Poll(ctx context.Context, onMsg func(Message), onCb func(Callback)) {
 	var offset int64
 	for ctx.Err() == nil {
 		q := url.Values{}
 		q.Set("timeout", "25")
 		q.Set("offset", strconv.FormatInt(offset, 10))
+		q.Set("allowed_updates", `["message","callback_query"]`)
 		var r struct {
 			OK     bool     `json:"ok"`
 			Result []update `json:"result"`
@@ -61,29 +140,26 @@ func (b *Bot) Poll(ctx context.Context, handler func(cmd string, args []string) 
 		}
 		for _, u := range r.Result {
 			offset = u.UpdateID + 1
-			if u.Message == nil || u.Message.Chat.ID != b.ChatID {
-				continue // abaikan chat selain admin
-			}
-			f := strings.Fields(u.Message.Text)
-			if len(f) == 0 || !strings.HasPrefix(f[0], "/") {
-				continue
-			}
-			cmd := strings.ToLower(strings.SplitN(f[0], "@", 2)[0])
-			reply := handler(cmd, f[1:])
-			if reply != "" {
-				b.Send(reply)
+			switch {
+			case u.Message != nil && u.Message.Chat.ID == b.ChatID && strings.TrimSpace(u.Message.Text) != "":
+				onMsg(Message{ID: u.Message.MessageID, Text: strings.TrimSpace(u.Message.Text)})
+			case u.CallbackQuery != nil && u.CallbackQuery.Message != nil && u.CallbackQuery.Message.Chat.ID == b.ChatID:
+				onCb(Callback{ID: u.CallbackQuery.ID, Data: u.CallbackQuery.Data, MsgID: u.CallbackQuery.Message.MessageID})
 			}
 		}
 	}
 }
 
 func Help() string {
-	return fmt.Sprint("Perintah:\n",
-		"/status – mode, saldo, PnL hari ini\n",
-		"/positions – posisi terbuka\n",
+	return fmt.Sprint("Gunakan tombol di bawah, atau perintah:\n",
+		"/status – mode, wallet aktif, saldo, PnL hari ini\n",
+		"/positions – posisi terbuka (+ tombol jual)\n",
+		"/trades – 10 trade terakhir\n",
 		"/pause – hentikan pembelian baru\n",
 		"/resume – lanjutkan pembelian\n",
 		"/sell <mint> – jual satu posisi sekarang\n",
 		"/sellall – jual semua posisi\n",
-		"/trades – 10 trade terakhir")
+		"/config – ubah konfigurasi filter & risiko\n",
+		"/wallet – kelola wallet (import, aktifkan, hapus)\n",
+		"/cancel – batalkan input yang sedang ditunggu")
 }

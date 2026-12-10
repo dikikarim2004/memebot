@@ -14,6 +14,7 @@ type Position struct {
 	Mint          string    `json:"mint"`
 	Symbol        string    `json:"symbol"`
 	Mode          string    `json:"mode"`
+	Wallet        string    `json:"wallet,omitempty"` // kosong = wallet .env (posisi lama)
 	CostLamports  uint64    `json:"cost_lamports"`
 	TokenAmount   string    `json:"token_amount"`
 	OpenedAt      time.Time `json:"opened_at"`
@@ -29,6 +30,7 @@ type Trade struct {
 	Mint        string    `json:"mint"`
 	Symbol      string    `json:"symbol"`
 	Mode        string    `json:"mode"`
+	Wallet      string    `json:"wallet,omitempty"`
 	Cost        uint64    `json:"cost_lamports"`
 	Proceeds    uint64    `json:"proceeds_lamports"`
 	PnLLamports int64     `json:"pnl_lamports"`

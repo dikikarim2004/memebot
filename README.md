@@ -18,6 +18,16 @@ Tombol menetap di footer chat: **Status, Posisi, Trades, Pause, Resume, Jual Sem
 
 **⚙️ Konfigurasi**: 15 parameter filter & risiko (MIN_LIQUIDITY_USD … MIN_SOL_RESERVE) bisa diubah langsung, berlaku tanpa restart. Nilai divalidasi dengan aturan yang sama seperti saat start. Perubahan disimpan di `data/settings.json` dan menimpa nilai `.env`. Tombol **Reset ke nilai .env** menghapus semua override.
 
+**Dry run ↔ live** bisa dipindah dari menu Konfigurasi (pindah ke LIVE meminta konfirmasi dan butuh wallet aktif + `SOLANA_RPC_URL`). Posisi terbuka selalu ditutup dengan mode saat dibeli.
+
+**Filter anti-rug** (RugCheck laporan lengkap): mint authority, freeze authority, top 10 holder %, LP locked %, insiders (`graphInsidersDetected`), skor, risiko danger. Data yang tidak tersedia = gagal bila filter aktif. Catatan: top 10 dijumlah langsung dari `topHolders` RugCheck, sehingga bisa ikut menghitung akun pool/bonding curve.
+
+**Stage GMGN**: pilih `new_creation` / `near_completion` / `completed` (satu, beberapa, atau semua). Bila dipilih, kandidat diambil dari `POST /v1/trenches` (format body sesuai gmgn-cli resmi); bila kosong, dari trending seperti sebelumnya.
+
+**Feed screening**: ringkasan tiap `FEED_INTERVAL` berisi jumlah token per tahap, alasan gugur di DexScreener, dan detail anti-rug token yang dicek (PASS/BLOCKED). Semua pesan Telegram dikirim lewat antrian di goroutine terpisah sehingga tidak menahan screening maupun swap.
+
+**TP/SL** dihitung dari jumlah SOL yang di-swap, bukan dari total SOL keluar (yang ikut memuat rent token account ±0,00204 SOL dan fee). PnL bersih tetap ditampilkan di notifikasi jual.
+
 **👛 Wallet**: import wallet dengan format `<nama> <private_key_base58>`. Pesan berisi private key langsung dihapus dari chat. Key disimpan terenkripsi AES-256-GCM di `data/wallets.json` dengan kunci dari `WALLET_ENC_KEY`. Wallet dari `WALLET_PRIVATE_KEY` (jika ada) tampil sebagai `env` dan tidak bisa dihapus dari Telegram.
 - Pembelian baru memakai wallet aktif.
 - Posisi terbuka selalu dijual dari wallet yang membelinya (posisi lama sebelum update ini = wallet `env`).

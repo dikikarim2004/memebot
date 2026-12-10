@@ -39,11 +39,25 @@ type Config struct {
 	RequireGMGNSec   bool    // fail-closed: tolak token jika cek security GMGN gagal
 	MaxRoundTripLoss float64 // % rugi maksimum simulasi beli lalu jual langsung (deteksi honeypot/pajak/likuiditas tipis)
 
+	// Filter anti-rug (data: RugCheck /v1/tokens/{mint}/report)
+	RequireMintDisabled   bool
+	RequireFreezeDisabled bool
+	MaxTop10HolderPct     float64 // 100 = nonaktif
+	MinLPLockedPct        float64 // 0 = nonaktif
+	MaxInsiders           int     // -1 = nonaktif (graphInsidersDetected)
+
+	// Sumber kandidat GMGN: kosong = trending (/v1/market/rank),
+	// isi = trenches (/v1/trenches) untuk stage terpilih.
+	GMGNStages []string
+
+	FeedInterval time.Duration // ringkasan screening ke Telegram; 0 = nonaktif
+
 	// Trading & risiko
 	SOLPerPositionLamports uint64
 	MaxOpenPositions       int
 	TakeProfitPct          float64
 	StopLossPct            float64
+	StopLossEnabled        bool // false = posisi tidak dijual saat menyentuh stop loss
 	MaxHoldDuration        time.Duration
 	DailyMaxLossSOL        float64
 	MinSOLReserveLamports  uint64
@@ -110,12 +124,24 @@ func Load() (*Config, error) {
 	c.RejectDangerRisk = get("REJECT_DANGER_RISK", "true") == "true"
 	c.RequireGMGNSec = get("REQUIRE_GMGN_SECURITY", "true") == "true"
 	c.MaxRoundTripLoss = num("MAX_ROUNDTRIP_LOSS_PCT", "10")
+	c.RequireMintDisabled = get("REQUIRE_MINT_AUTH_DISABLED", "true") == "true"
+	c.RequireFreezeDisabled = get("REQUIRE_FREEZE_AUTH_DISABLED", "true") == "true"
+	c.MaxTop10HolderPct = num("MAX_TOP10_HOLDER_PCT", "100")
+	c.MinLPLockedPct = num("MIN_LP_LOCKED_PCT", "0")
+	c.MaxInsiders = int(num("MAX_INSIDERS", "-1"))
+	if st, err := ParseStages(get("GMGN_STAGES", "")); err != nil {
+		errs = append(errs, err.Error())
+	} else {
+		c.GMGNStages = st
+	}
+	c.FeedInterval = dur("FEED_INTERVAL", "5m")
 
 	sol := num("SOL_PER_POSITION", "0.02")
 	c.SOLPerPositionLamports = uint64(sol * 1e9)
 	c.MaxOpenPositions = int(num("MAX_OPEN_POSITIONS", "3"))
 	c.TakeProfitPct = num("TAKE_PROFIT_PCT", "50")
 	c.StopLossPct = num("STOP_LOSS_PCT", "25")
+	c.StopLossEnabled = get("STOP_LOSS_ENABLED", "true") == "true"
 	c.MaxHoldDuration = dur("MAX_HOLD_DURATION", "2h")
 	c.DailyMaxLossSOL = num("DAILY_MAX_LOSS_SOL", "0.1")
 	c.MinSOLReserveLamports = uint64(num("MIN_SOL_RESERVE", "0.02") * 1e9)
@@ -152,6 +178,11 @@ func Load() (*Config, error) {
 	}
 	if c.SOLPerPositionLamports == 0 || c.MaxOpenPositions < 1 || c.TakeProfitPct <= 0 || c.StopLossPct <= 0 || c.StopLossPct >= 100 {
 		errs = append(errs, "parameter trading tidak valid (SOL_PER_POSITION, MAX_OPEN_POSITIONS, TAKE_PROFIT_PCT, STOP_LOSS_PCT)")
+	}
+	if len(errs) == 0 {
+		if err := c.ValidateTrading(); err != nil {
+			errs = append(errs, err.Error())
+		}
 	}
 	if len(errs) > 0 {
 		return nil, fmt.Errorf("konfigurasi tidak valid:\n- %s", strings.Join(errs, "\n- "))

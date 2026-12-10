@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"memebot/internal/httpx"
@@ -16,6 +17,42 @@ import (
 type Bot struct {
 	Token  string
 	ChatID int64
+
+	once   sync.Once
+	mu     sync.Mutex
+	closed bool
+	queue  chan map[string]any
+	done   chan struct{}
+}
+
+// worker mengirim pesan berurutan di goroutine terpisah sehingga pemanggil
+// (screening, swap, monitor) tidak pernah menunggu jaringan Telegram.
+func (b *Bot) start() {
+	b.once.Do(func() {
+		b.queue = make(chan map[string]any, 500)
+		b.done = make(chan struct{})
+		go func() {
+			defer close(b.done)
+			for body := range b.queue {
+				b.call("sendMessage", body, nil)
+			}
+		}()
+	})
+}
+
+// Close menunggu antrian terkirim (maks timeout), dipakai saat shutdown.
+func (b *Bot) Close(timeout time.Duration) {
+	b.start()
+	b.mu.Lock()
+	if !b.closed {
+		b.closed = true
+		close(b.queue)
+	}
+	b.mu.Unlock()
+	select {
+	case <-b.done:
+	case <-time.After(timeout):
+	}
 }
 
 func (b *Bot) api(method string) string {
@@ -38,12 +75,23 @@ func (b *Bot) Send(text string) {
 }
 
 // SendMarkup mengirim pesan dengan reply_markup (reply keyboard footer atau inline keyboard).
+// Non-blocking: pesan masuk antrian; jika antrian penuh pesan dibuang & dicatat di log.
 func (b *Bot) SendMarkup(text string, markup any) {
+	b.start()
 	body := map[string]any{"chat_id": b.ChatID, "text": text, "disable_web_page_preview": true}
 	if markup != nil {
 		body["reply_markup"] = markup
 	}
-	b.call("sendMessage", body, nil)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return
+	}
+	select {
+	case b.queue <- body:
+	default:
+		log.Printf("telegram: antrian penuh, pesan dibuang: %.80s", text)
+	}
 }
 
 // Edit mengganti teks & inline keyboard pesan yang sudah ada (dipakai menu inline).

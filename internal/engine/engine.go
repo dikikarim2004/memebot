@@ -30,10 +30,26 @@ type Engine struct {
 	Rug    *rugcheck.Client
 	Dex    *dexscreener.Client
 	Jup    *jupiter.Client
-	Exec   Executor
-	Notify func(string)
+	Dry    Executor
+	Live   Executor     // nil bila SOLANA_RPC_URL tidak diisi
+	Notify func(string) // harus non-blocking (antrian Telegram)
 
 	tradeMu sync.Mutex // satu transaksi pada satu waktu
+
+	feedMu   sync.Mutex
+	feed     feedStats
+	lastFeed time.Time
+}
+
+// execFor memilih executor sesuai mode. Posisi terbuka selalu dijual dengan mode saat dibeli.
+func (e *Engine) execFor(mode string) (Executor, error) {
+	if mode == "live" {
+		if e.Live == nil {
+			return nil, errors.New("executor live tidak tersedia (SOLANA_RPC_URL kosong)")
+		}
+		return e.Live, nil
+	}
+	return e.Dry, nil
 }
 
 // cfg mengambil snapshot konfigurasi terbaru.
@@ -79,18 +95,31 @@ func (e *Engine) loop(ctx context.Context, every time.Duration, fn func(context.
 // ---------------- SCAN ----------------
 
 func (e *Engine) scan(ctx context.Context) {
+	defer e.maybeFeed()
 	now := time.Now()
 	var blocked error
 	e.Store.Update(func(s *store.State) { blocked = risk.CanOpen(s, e.cfg(), now) })
 	if blocked != nil {
+		e.feedNote(func(f *feedStats) { f.blocked = blocked.Error() })
 		return
 	}
+	e.feedNote(func(f *feedStats) { f.scans++; f.blocked = "" })
 
-	toks, err := e.GMGN.TrendingSOL(ctx, e.cfg().GMGNRankInterval, e.cfg().GMGNRankExtraQS)
+	var toks []gmgn.Token
+	var err error
+	src := "GMGN trending " + e.cfg().GMGNRankInterval
+	if st := e.cfg().GMGNStages; len(st) > 0 {
+		src = "GMGN trenches " + strings.Join(st, ",")
+		toks, err = e.GMGN.Trenches(ctx, st)
+	} else {
+		toks, err = e.GMGN.TrendingSOL(ctx, e.cfg().GMGNRankInterval, e.cfg().GMGNRankExtraQS)
+	}
 	if err != nil {
-		log.Printf("gmgn trending: %v", err)
+		log.Printf("%s: %v", src, err)
+		e.feedNote(func(f *feedStats) { f.addError(src + ": " + err.Error()) })
 		return
 	}
+	e.feedNote(func(f *feedStats) { f.source = src; f.fetched += len(toks) })
 
 	var cands []gmgn.Token
 	e.Store.View(func(s *store.State) {
@@ -104,6 +133,7 @@ func (e *Engine) scan(ctx context.Context) {
 			cands = append(cands, t)
 		}
 	})
+	e.feedNote(func(f *feedStats) { f.fresh += len(cands) })
 	if len(cands) == 0 {
 		return
 	}
@@ -114,6 +144,7 @@ func (e *Engine) scan(ctx context.Context) {
 	stats, err := e.Dex.Stats(ctx, addrs)
 	if err != nil {
 		log.Printf("dexscreener: %v", err)
+		e.feedNote(func(f *feedStats) { f.addError("dexscreener: " + err.Error()) })
 		return
 	}
 
@@ -123,15 +154,31 @@ func (e *Engine) scan(ctx context.Context) {
 		s dexscreener.Stats
 	}
 	var pass []scored
+	dexFail := map[string]int{}
 	for _, c := range cands {
 		st := stats[c.Address]
 		age := st.Age.Minutes()
-		if !st.Found || st.LiquidityUSD < e.cfg().MinLiquidityUSD || st.Volume5mUSD < e.cfg().MinVolume5mUSD ||
-			age < e.cfg().MinAgeMinutes || age > e.cfg().MaxAgeMinutes {
-			continue
+		switch {
+		case !st.Found:
+			dexFail["tidak ada di DexScreener"]++
+		case st.LiquidityUSD < e.cfg().MinLiquidityUSD:
+			dexFail["likuiditas rendah"]++
+		case st.Volume5mUSD < e.cfg().MinVolume5mUSD:
+			dexFail["volume 5m rendah"]++
+		case age < e.cfg().MinAgeMinutes:
+			dexFail["terlalu baru"]++
+		case age > e.cfg().MaxAgeMinutes:
+			dexFail["terlalu tua"]++
+		default:
+			pass = append(pass, scored{c, st})
 		}
-		pass = append(pass, scored{c, st})
 	}
+	e.feedNote(func(f *feedStats) {
+		f.dexPass += len(pass)
+		for k, v := range dexFail {
+			f.dexFail[k] += v
+		}
+	})
 	sort.Slice(pass, func(i, j int) bool { return pass[i].s.Volume5mUSD > pass[j].s.Volume5mUSD })
 
 	// Filter tahap 2 (mahal): keamanan & simulasi round-trip, lalu beli.
@@ -145,6 +192,7 @@ func (e *Engine) scan(ctx context.Context) {
 			return
 		}
 		reason, ok := e.vet(ctx, p.t.Address)
+		e.feedNote(func(f *feedStats) { f.addItem(p.t, p.s, reason, ok) })
 		if !ok {
 			log.Printf("tolak %s (%s): %s", p.t.Symbol, short(p.t.Address), reason)
 			e.Store.Update(func(s *store.State) { s.Cooldown[p.t.Address] = time.Now().Add(e.cfg().CooldownPerToken) })
@@ -154,44 +202,120 @@ func (e *Engine) scan(ctx context.Context) {
 	}
 }
 
-// vet: RugCheck + GMGN security + simulasi beli-lalu-jual via Jupiter.
+// vet: RugCheck (laporan lengkap) + GMGN security + simulasi beli-lalu-jual via Jupiter.
+// Semua cek anti-rug dievaluasi sekaligus agar alasan penolakan lengkap.
 func (e *Engine) vet(ctx context.Context, mint string) (string, bool) {
-	rc, err := e.Rug.Summary(ctx, mint)
+	c := e.cfg()
+	rc, err := e.Rug.Report(ctx, mint)
 	if err != nil {
-		return "rugcheck error: " + err.Error(), false
+		return "FAIL: rugcheck error: " + err.Error(), false
 	}
-	if rc.ScoreNormalised > e.cfg().MaxRugcheckScore {
-		return fmt.Sprintf("rugcheck score %.0f > %.0f", rc.ScoreNormalised, e.cfg().MaxRugcheckScore), false
+	var metrics, fails []string
+
+	authTxt := func(known, enabled bool) string {
+		switch {
+		case !known:
+			return "unknown"
+		case enabled:
+			return "ENABLED"
+		}
+		return "disabled"
 	}
-	if d := rc.DangerRisks(); e.cfg().RejectDangerRisk && len(d) > 0 {
-		return "rugcheck danger: " + strings.Join(d, ", "), false
+	metrics = append(metrics, "mint authority "+authTxt(rc.MintKnown, rc.MintEnabled),
+		"freeze authority "+authTxt(rc.FreezeKnown, rc.FreezeEnabled))
+	if c.RequireMintDisabled && (!rc.MintKnown || rc.MintEnabled) {
+		fails = append(fails, "mint authority "+authTxt(rc.MintKnown, rc.MintEnabled)+" (wajib disabled)")
 	}
-	if _, err := e.GMGN.Security(ctx, mint); err != nil && e.cfg().RequireGMGNSec {
-		return "gmgn security tidak tersedia: " + err.Error(), false
+	if c.RequireFreezeDisabled && (!rc.FreezeKnown || rc.FreezeEnabled) {
+		fails = append(fails, "freeze authority "+authTxt(rc.FreezeKnown, rc.FreezeEnabled)+" (wajib disabled)")
 	}
 
-	amt := strconv.FormatUint(e.cfg().SOLPerPositionLamports, 10)
-	buy, err := e.Jup.GetOrder(ctx, jupiter.SOLMint, mint, amt, "", e.cfg().SlippageBps)
-	if err != nil {
-		return "jupiter beli: " + err.Error(), false
+	if top, ok := rc.Top10Pct(); ok {
+		metrics = append(metrics, fmt.Sprintf("Top 10 %.2f%%", top))
+		if c.MaxTop10HolderPct < 100 && top > c.MaxTop10HolderPct {
+			fails = append(fails, fmt.Sprintf("top-10 holders own %.2f%% (maximum %.0f%%)", top, c.MaxTop10HolderPct))
+		}
+	} else {
+		metrics = append(metrics, "Top 10 n/a")
+		if c.MaxTop10HolderPct < 100 {
+			fails = append(fails, "data top holder tidak tersedia")
+		}
 	}
-	sell, err := e.Jup.GetOrder(ctx, mint, jupiter.SOLMint, buy.OutAmount, "", e.cfg().SlippageBps)
+
+	if lp, ok := rc.LPLockedPct(); ok {
+		metrics = append(metrics, fmt.Sprintf("LP locked %.2f%%", lp))
+		if c.MinLPLockedPct > 0 && lp < c.MinLPLockedPct {
+			fails = append(fails, fmt.Sprintf("LP locked %.2f%% (minimum %.0f%%)", lp, c.MinLPLockedPct))
+		}
+	} else {
+		metrics = append(metrics, "LP locked n/a")
+		if c.MinLPLockedPct > 0 {
+			fails = append(fails, "data LP tidak tersedia")
+		}
+	}
+
+	if rc.GraphInsidersDetected != nil {
+		n := *rc.GraphInsidersDetected
+		metrics = append(metrics, fmt.Sprintf("insiders %d", n))
+		if c.MaxInsiders >= 0 && n > c.MaxInsiders {
+			fails = append(fails, fmt.Sprintf("insiders %d (maximum %d)", n, c.MaxInsiders))
+		}
+	} else {
+		metrics = append(metrics, "insiders n/a")
+		if c.MaxInsiders >= 0 {
+			fails = append(fails, "data insiders tidak tersedia")
+		}
+	}
+
+	metrics = append(metrics, fmt.Sprintf("score %.0f", rc.ScoreNormalised))
+	if rc.ScoreNormalised > c.MaxRugcheckScore {
+		fails = append(fails, fmt.Sprintf("rugcheck score %.0f (maximum %.0f)", rc.ScoreNormalised, c.MaxRugcheckScore))
+	}
+	if d := rc.DangerRisks(); c.RejectDangerRisk && len(d) > 0 {
+		fails = append(fails, "danger: "+strings.Join(d, ", "))
+	}
+
+	detail := func(prefix string, extra ...string) string {
+		parts := append(append(append([]string{}, metrics...), fails...), extra...)
+		return prefix + strings.Join(parts, "; ") + "; source=RugCheck public API; checkedAt=" + time.Now().UTC().Format("2006-01-02T15:04:05Z")
+	}
+	if len(fails) > 0 {
+		return detail("FAIL: "), false
+	}
+
+	if _, err := e.GMGN.Security(ctx, mint); err != nil && c.RequireGMGNSec {
+		return detail("FAIL: ", "gmgn security tidak tersedia: "+err.Error()), false
+	}
+
+	amt := strconv.FormatUint(c.SOLPerPositionLamports, 10)
+	buy, err := e.Jup.GetOrder(ctx, jupiter.SOLMint, mint, amt, "", c.SlippageBps)
 	if err != nil {
-		return "jupiter jual (kemungkinan tidak bisa dijual): " + err.Error(), false
+		return detail("FAIL: ", "jupiter beli: "+err.Error()), false
+	}
+	sell, err := e.Jup.GetOrder(ctx, mint, jupiter.SOLMint, buy.OutAmount, "", c.SlippageBps)
+	if err != nil {
+		return detail("FAIL: ", "jupiter jual (kemungkinan tidak bisa dijual): "+err.Error()), false
 	}
 	back, _ := sell.OutAmountUint()
-	loss := 100 * (1 - float64(back)/float64(e.cfg().SOLPerPositionLamports))
-	if loss > e.cfg().MaxRoundTripLoss {
-		return fmt.Sprintf("rugi round-trip %.1f%% > %.1f%%", loss, e.cfg().MaxRoundTripLoss), false
+	loss := 100 * (1 - float64(back)/float64(c.SOLPerPositionLamports))
+	if loss > c.MaxRoundTripLoss {
+		return detail("FAIL: ", fmt.Sprintf("round-trip %.1f%% (maximum %.1f%%)", loss, c.MaxRoundTripLoss)), false
 	}
-	return fmt.Sprintf("rugcheck %.0f, round-trip %.1f%%", rc.ScoreNormalised, loss), true
+	return detail("PASS: ", fmt.Sprintf("round-trip %.1f%%", loss)), true
 }
 
 func (e *Engine) open(ctx context.Context, t gmgn.Token, st dexscreener.Stats, why string) {
 	e.tradeMu.Lock()
 	defer e.tradeMu.Unlock()
 
-	amount, cost, sig, wallet, err := e.Exec.Buy(ctx, t.Address, e.cfg().SOLPerPositionLamports)
+	mode := e.cfg().Mode
+	swapIn := e.cfg().SOLPerPositionLamports
+	ex, err := e.execFor(mode)
+	if err != nil {
+		e.Notify("❌ Gagal BELI " + t.Symbol + ": " + err.Error())
+		return
+	}
+	amount, cost, sig, wallet, err := ex.Buy(ctx, t.Address, swapIn)
 	if err != nil {
 		e.Notify(fmt.Sprintf("❌ Gagal BELI %s (%s)\n%v", t.Symbol, short(t.Address), err))
 		e.Store.Update(func(s *store.State) { s.Cooldown[t.Address] = time.Now().Add(e.cfg().CooldownPerToken) })
@@ -199,13 +323,14 @@ func (e *Engine) open(ctx context.Context, t gmgn.Token, st dexscreener.Stats, w
 	}
 	e.Store.Update(func(s *store.State) {
 		s.Positions[t.Address] = &store.Position{
-			Mint: t.Address, Symbol: t.Symbol, Mode: e.Exec.Name(), Wallet: wallet, CostLamports: cost,
-			TokenAmount: amount, OpenedAt: time.Now(), BuySig: sig, LastValue: cost,
+			Mint: t.Address, Symbol: t.Symbol, Mode: ex.Name(), Wallet: wallet, CostLamports: cost,
+			SwapLamports: swapIn, TokenAmount: amount, OpenedAt: time.Now(), BuySig: sig, LastValue: swapIn,
 		}
 		s.Cooldown[t.Address] = time.Now().Add(e.cfg().CooldownPerToken)
 	})
-	e.Notify(fmt.Sprintf("🟢 BELI [%s] %s\nMint: %s\nModal: %s SOL\nLikuiditas: $%.0f | Vol 5m: $%.0f\nAlasan: %s\nTx: %s",
-		strings.ToUpper(e.Exec.Name()), t.Symbol, t.Address, sol(cost), st.LiquidityUSD, st.Volume5mUSD, why, sig))
+	e.feedNote(func(f *feedStats) { f.bought++ })
+	e.Notify(fmt.Sprintf("🟢 BELI [%s] %s\nMint: %s\nSwap: %s SOL | Total keluar (incl. fee & rent): %s SOL\nLikuiditas: $%.0f | Vol 5m: $%.0f\nAnti-rug: %s\nTx: %s",
+		strings.ToUpper(ex.Name()), t.Symbol, t.Address, sol(swapIn), sol(cost), st.LiquidityUSD, st.Volume5mUSD, why, sig))
 }
 
 // ---------------- MONITOR ----------------
@@ -241,11 +366,11 @@ func (e *Engine) monitor(ctx context.Context) {
 						sp.LastValue, sp.LastCheck = v, time.Now()
 					}
 				})
-				pnl := 100 * (float64(v)/float64(p.CostLamports) - 1)
+				pnl := 100 * (float64(v)/float64(p.Basis()) - 1) // basis = SOL yang di-swap
 				switch {
 				case pnl >= e.cfg().TakeProfitPct:
 					reason = fmt.Sprintf("take profit %.1f%%", pnl)
-				case pnl <= -e.cfg().StopLossPct:
+				case e.cfg().StopLossEnabled && pnl <= -e.cfg().StopLossPct:
 					reason = fmt.Sprintf("stop loss %.1f%%", pnl)
 				case time.Since(p.OpenedAt) > e.cfg().MaxHoldDuration:
 					reason = fmt.Sprintf("timeout %s (%.1f%%)", e.cfg().MaxHoldDuration, pnl)
@@ -274,7 +399,12 @@ func (e *Engine) Close(ctx context.Context, mint, reason string) error {
 		return errors.New("posisi tidak ditemukan")
 	}
 
-	proceeds, sig, err := e.Exec.Sell(ctx, p.Wallet, p.Mint, p.TokenAmount)
+	ex, err := e.execFor(p.Mode)
+	if err != nil {
+		e.Notify("⚠️ Gagal JUAL " + p.Symbol + ": " + err.Error())
+		return err
+	}
+	proceeds, sig, err := ex.Sell(ctx, p.Wallet, p.Mint, p.TokenAmount)
 	if err != nil && !errors.Is(err, ErrNoBalance) {
 		var fails int
 		e.Store.Update(func(s *store.State) {
@@ -310,9 +440,10 @@ func (e *Engine) Close(ctx context.Context, mint, reason string) error {
 	if pnl > 0 {
 		icon = "✅"
 	}
-	e.Notify(fmt.Sprintf("%s JUAL [%s] %s\nAlasan: %s\nModal: %s → Hasil: %s SOL\nPnL: %+.4f SOL (%+.1f%%)\nTx: %s",
-		icon, strings.ToUpper(p.Mode), p.Symbol, reason, sol(p.CostLamports), sol(proceeds),
-		float64(pnl)/1e9, 100*float64(pnl)/float64(p.CostLamports), sig))
+	pricePct := 100 * (float64(proceeds)/float64(p.Basis()) - 1)
+	e.Notify(fmt.Sprintf("%s JUAL [%s] %s\nAlasan: %s\nSwap: %s SOL → Hasil: %s SOL (%+.1f%%)\nPnL bersih (incl. fee & rent): %+.4f SOL dari total keluar %s SOL\nTx: %s",
+		icon, strings.ToUpper(p.Mode), p.Symbol, reason, sol(p.Basis()), sol(proceeds), pricePct,
+		float64(pnl)/1e9, sol(p.CostLamports), sig))
 	return nil
 }
 

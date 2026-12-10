@@ -52,7 +52,10 @@ type Config struct {
 	CooldownPerToken       time.Duration
 	Timezone               *time.Location
 
-	StatePath string
+	StatePath    string
+	SettingsPath string // override konfigurasi dari Telegram
+	WalletsPath  string // wallet hasil import (terenkripsi)
+	WalletEncKey string // passphrase enkripsi wallet import
 }
 
 func Load() (*Config, error) {
@@ -126,6 +129,9 @@ func Load() (*Config, error) {
 	}
 	c.Timezone = tz
 	c.StatePath = get("STATE_PATH", "./data/state.json")
+	c.SettingsPath = get("SETTINGS_PATH", "./data/settings.json")
+	c.WalletsPath = get("WALLETS_PATH", "./data/wallets.json")
+	c.WalletEncKey = get("WALLET_ENC_KEY", "")
 
 	if c.Mode != "dry" && c.Mode != "live" {
 		errs = append(errs, "MODE harus dry atau live")
@@ -137,8 +143,8 @@ func Load() (*Config, error) {
 		errs = append(errs, "TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID wajib diisi")
 	}
 	if c.Mode == "live" {
-		if c.WalletPrivKey == "" {
-			errs = append(errs, "WALLET_PRIVATE_KEY wajib untuk mode live")
+		if c.WalletPrivKey == "" && c.WalletEncKey == "" {
+			errs = append(errs, "mode live butuh WALLET_PRIVATE_KEY atau WALLET_ENC_KEY (untuk wallet import via Telegram)")
 		}
 		if c.RPCURL == "" {
 			errs = append(errs, "SOLANA_RPC_URL wajib untuk mode live")

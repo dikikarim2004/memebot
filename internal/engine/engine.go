@@ -24,7 +24,7 @@ import (
 const maxSellFailures = 5
 
 type Engine struct {
-	Cfg    *config.Config
+	Conf   *config.Holder // konfigurasi aktif, bisa diubah lewat Telegram
 	Store  *store.Store
 	GMGN   *gmgn.Client
 	Rug    *rugcheck.Client
@@ -36,6 +36,9 @@ type Engine struct {
 	tradeMu sync.Mutex // satu transaksi pada satu waktu
 }
 
+// cfg mengambil snapshot konfigurasi terbaru.
+func (e *Engine) cfg() *config.Config { return e.Conf.Get() }
+
 func sol(l uint64) string { return strconv.FormatFloat(float64(l)/1e9, 'f', 4, 64) }
 
 func short(m string) string {
@@ -46,8 +49,8 @@ func short(m string) string {
 }
 
 func (e *Engine) Run(ctx context.Context) {
-	go e.loop(ctx, e.Cfg.MonitorInterval, e.monitor)
-	e.loop(ctx, e.Cfg.ScanInterval, e.scan)
+	go e.loop(ctx, e.cfg().MonitorInterval, e.monitor)
+	e.loop(ctx, e.cfg().ScanInterval, e.scan)
 }
 
 func (e *Engine) loop(ctx context.Context, every time.Duration, fn func(context.Context)) {
@@ -78,12 +81,12 @@ func (e *Engine) loop(ctx context.Context, every time.Duration, fn func(context.
 func (e *Engine) scan(ctx context.Context) {
 	now := time.Now()
 	var blocked error
-	e.Store.Update(func(s *store.State) { blocked = risk.CanOpen(s, e.Cfg, now) })
+	e.Store.Update(func(s *store.State) { blocked = risk.CanOpen(s, e.cfg(), now) })
 	if blocked != nil {
 		return
 	}
 
-	toks, err := e.GMGN.TrendingSOL(ctx, e.Cfg.GMGNRankInterval, e.Cfg.GMGNRankExtraQS)
+	toks, err := e.GMGN.TrendingSOL(ctx, e.cfg().GMGNRankInterval, e.cfg().GMGNRankExtraQS)
 	if err != nil {
 		log.Printf("gmgn trending: %v", err)
 		return
@@ -123,8 +126,8 @@ func (e *Engine) scan(ctx context.Context) {
 	for _, c := range cands {
 		st := stats[c.Address]
 		age := st.Age.Minutes()
-		if !st.Found || st.LiquidityUSD < e.Cfg.MinLiquidityUSD || st.Volume5mUSD < e.Cfg.MinVolume5mUSD ||
-			age < e.Cfg.MinAgeMinutes || age > e.Cfg.MaxAgeMinutes {
+		if !st.Found || st.LiquidityUSD < e.cfg().MinLiquidityUSD || st.Volume5mUSD < e.cfg().MinVolume5mUSD ||
+			age < e.cfg().MinAgeMinutes || age > e.cfg().MaxAgeMinutes {
 			continue
 		}
 		pass = append(pass, scored{c, st})
@@ -137,14 +140,14 @@ func (e *Engine) scan(ctx context.Context) {
 			return
 		}
 		var stop error
-		e.Store.Update(func(s *store.State) { stop = risk.CanOpen(s, e.Cfg, time.Now()) })
+		e.Store.Update(func(s *store.State) { stop = risk.CanOpen(s, e.cfg(), time.Now()) })
 		if stop != nil {
 			return
 		}
 		reason, ok := e.vet(ctx, p.t.Address)
 		if !ok {
 			log.Printf("tolak %s (%s): %s", p.t.Symbol, short(p.t.Address), reason)
-			e.Store.Update(func(s *store.State) { s.Cooldown[p.t.Address] = time.Now().Add(e.Cfg.CooldownPerToken) })
+			e.Store.Update(func(s *store.State) { s.Cooldown[p.t.Address] = time.Now().Add(e.cfg().CooldownPerToken) })
 			continue
 		}
 		e.open(ctx, p.t, p.s, reason)
@@ -157,29 +160,29 @@ func (e *Engine) vet(ctx context.Context, mint string) (string, bool) {
 	if err != nil {
 		return "rugcheck error: " + err.Error(), false
 	}
-	if rc.ScoreNormalised > e.Cfg.MaxRugcheckScore {
-		return fmt.Sprintf("rugcheck score %.0f > %.0f", rc.ScoreNormalised, e.Cfg.MaxRugcheckScore), false
+	if rc.ScoreNormalised > e.cfg().MaxRugcheckScore {
+		return fmt.Sprintf("rugcheck score %.0f > %.0f", rc.ScoreNormalised, e.cfg().MaxRugcheckScore), false
 	}
-	if d := rc.DangerRisks(); e.Cfg.RejectDangerRisk && len(d) > 0 {
+	if d := rc.DangerRisks(); e.cfg().RejectDangerRisk && len(d) > 0 {
 		return "rugcheck danger: " + strings.Join(d, ", "), false
 	}
-	if _, err := e.GMGN.Security(ctx, mint); err != nil && e.Cfg.RequireGMGNSec {
+	if _, err := e.GMGN.Security(ctx, mint); err != nil && e.cfg().RequireGMGNSec {
 		return "gmgn security tidak tersedia: " + err.Error(), false
 	}
 
-	amt := strconv.FormatUint(e.Cfg.SOLPerPositionLamports, 10)
-	buy, err := e.Jup.GetOrder(ctx, jupiter.SOLMint, mint, amt, "", e.Cfg.SlippageBps)
+	amt := strconv.FormatUint(e.cfg().SOLPerPositionLamports, 10)
+	buy, err := e.Jup.GetOrder(ctx, jupiter.SOLMint, mint, amt, "", e.cfg().SlippageBps)
 	if err != nil {
 		return "jupiter beli: " + err.Error(), false
 	}
-	sell, err := e.Jup.GetOrder(ctx, mint, jupiter.SOLMint, buy.OutAmount, "", e.Cfg.SlippageBps)
+	sell, err := e.Jup.GetOrder(ctx, mint, jupiter.SOLMint, buy.OutAmount, "", e.cfg().SlippageBps)
 	if err != nil {
 		return "jupiter jual (kemungkinan tidak bisa dijual): " + err.Error(), false
 	}
 	back, _ := sell.OutAmountUint()
-	loss := 100 * (1 - float64(back)/float64(e.Cfg.SOLPerPositionLamports))
-	if loss > e.Cfg.MaxRoundTripLoss {
-		return fmt.Sprintf("rugi round-trip %.1f%% > %.1f%%", loss, e.Cfg.MaxRoundTripLoss), false
+	loss := 100 * (1 - float64(back)/float64(e.cfg().SOLPerPositionLamports))
+	if loss > e.cfg().MaxRoundTripLoss {
+		return fmt.Sprintf("rugi round-trip %.1f%% > %.1f%%", loss, e.cfg().MaxRoundTripLoss), false
 	}
 	return fmt.Sprintf("rugcheck %.0f, round-trip %.1f%%", rc.ScoreNormalised, loss), true
 }
@@ -188,18 +191,18 @@ func (e *Engine) open(ctx context.Context, t gmgn.Token, st dexscreener.Stats, w
 	e.tradeMu.Lock()
 	defer e.tradeMu.Unlock()
 
-	amount, cost, sig, err := e.Exec.Buy(ctx, t.Address, e.Cfg.SOLPerPositionLamports)
+	amount, cost, sig, wallet, err := e.Exec.Buy(ctx, t.Address, e.cfg().SOLPerPositionLamports)
 	if err != nil {
 		e.Notify(fmt.Sprintf("❌ Gagal BELI %s (%s)\n%v", t.Symbol, short(t.Address), err))
-		e.Store.Update(func(s *store.State) { s.Cooldown[t.Address] = time.Now().Add(e.Cfg.CooldownPerToken) })
+		e.Store.Update(func(s *store.State) { s.Cooldown[t.Address] = time.Now().Add(e.cfg().CooldownPerToken) })
 		return
 	}
 	e.Store.Update(func(s *store.State) {
 		s.Positions[t.Address] = &store.Position{
-			Mint: t.Address, Symbol: t.Symbol, Mode: e.Exec.Name(), CostLamports: cost,
+			Mint: t.Address, Symbol: t.Symbol, Mode: e.Exec.Name(), Wallet: wallet, CostLamports: cost,
 			TokenAmount: amount, OpenedAt: time.Now(), BuySig: sig, LastValue: cost,
 		}
-		s.Cooldown[t.Address] = time.Now().Add(e.Cfg.CooldownPerToken)
+		s.Cooldown[t.Address] = time.Now().Add(e.cfg().CooldownPerToken)
 	})
 	e.Notify(fmt.Sprintf("🟢 BELI [%s] %s\nMint: %s\nModal: %s SOL\nLikuiditas: $%.0f | Vol 5m: $%.0f\nAlasan: %s\nTx: %s",
 		strings.ToUpper(e.Exec.Name()), t.Symbol, t.Address, sol(cost), st.LiquidityUSD, st.Volume5mUSD, why, sig))
@@ -223,10 +226,10 @@ func (e *Engine) monitor(ctx context.Context) {
 		}
 		reason := p.PendingReason
 		if reason == "" {
-			o, err := e.Jup.GetOrder(ctx, p.Mint, jupiter.SOLMint, p.TokenAmount, "", e.Cfg.SlippageBps)
+			o, err := e.Jup.GetOrder(ctx, p.Mint, jupiter.SOLMint, p.TokenAmount, "", e.cfg().SlippageBps)
 			if err != nil {
 				log.Printf("quote %s: %v", p.Symbol, err)
-				if time.Since(p.OpenedAt) > e.Cfg.MaxHoldDuration {
+				if time.Since(p.OpenedAt) > e.cfg().MaxHoldDuration {
 					reason = "timeout (quote gagal)"
 				} else {
 					continue
@@ -240,12 +243,12 @@ func (e *Engine) monitor(ctx context.Context) {
 				})
 				pnl := 100 * (float64(v)/float64(p.CostLamports) - 1)
 				switch {
-				case pnl >= e.Cfg.TakeProfitPct:
+				case pnl >= e.cfg().TakeProfitPct:
 					reason = fmt.Sprintf("take profit %.1f%%", pnl)
-				case pnl <= -e.Cfg.StopLossPct:
+				case pnl <= -e.cfg().StopLossPct:
 					reason = fmt.Sprintf("stop loss %.1f%%", pnl)
-				case time.Since(p.OpenedAt) > e.Cfg.MaxHoldDuration:
-					reason = fmt.Sprintf("timeout %s (%.1f%%)", e.Cfg.MaxHoldDuration, pnl)
+				case time.Since(p.OpenedAt) > e.cfg().MaxHoldDuration:
+					reason = fmt.Sprintf("timeout %s (%.1f%%)", e.cfg().MaxHoldDuration, pnl)
 				}
 			}
 		}
@@ -271,7 +274,7 @@ func (e *Engine) Close(ctx context.Context, mint, reason string) error {
 		return errors.New("posisi tidak ditemukan")
 	}
 
-	proceeds, sig, err := e.Exec.Sell(ctx, p.Mint, p.TokenAmount)
+	proceeds, sig, err := e.Exec.Sell(ctx, p.Wallet, p.Mint, p.TokenAmount)
 	if err != nil && !errors.Is(err, ErrNoBalance) {
 		var fails int
 		e.Store.Update(func(s *store.State) {
@@ -299,7 +302,7 @@ func (e *Engine) Close(ctx context.Context, mint, reason string) error {
 	e.Store.Update(func(s *store.State) {
 		delete(s.Positions, mint)
 		s.Trades = append(s.Trades, store.Trade{
-			Mint: p.Mint, Symbol: p.Symbol, Mode: p.Mode, Cost: p.CostLamports, Proceeds: proceeds,
+			Mint: p.Mint, Symbol: p.Symbol, Mode: p.Mode, Wallet: p.Wallet, Cost: p.CostLamports, Proceeds: proceeds,
 			PnLLamports: pnl, Reason: reason, OpenedAt: p.OpenedAt, ClosedAt: time.Now(), SellSig: sig,
 		})
 	})

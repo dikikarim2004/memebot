@@ -3,6 +3,7 @@ package solana
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 
 	"memebot/internal/httpx"
@@ -70,4 +71,81 @@ func (c *RPC) GetTokenBalance(ctx context.Context, owner, mint string) (*big.Int
 		}
 	}
 	return total, nil
+}
+
+// Program ID SPL Token & Token-2022 (instruksi CloseAccount = indeks 9 di keduanya).
+const (
+	TokenProgram     = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+	Token2022Program = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+)
+
+type TokenAccount struct {
+	Pubkey  string
+	Program string
+	Amount  string
+}
+
+// GetTokenAccounts: semua token account milik owner untuk mint tertentu.
+func (c *RPC) GetTokenAccounts(ctx context.Context, owner, mint string) ([]TokenAccount, error) {
+	type acc struct {
+		Pubkey  string `json:"pubkey"`
+		Account struct {
+			Owner string `json:"owner"`
+			Data  struct {
+				Parsed struct {
+					Info struct {
+						TokenAmount struct {
+							Amount string `json:"amount"`
+						} `json:"tokenAmount"`
+					} `json:"info"`
+				} `json:"parsed"`
+			} `json:"data"`
+		} `json:"account"`
+	}
+	r, err := call[struct {
+		Value []acc `json:"value"`
+	}](ctx, c.URL, "getTokenAccountsByOwner", []any{
+		owner, map[string]string{"mint": mint},
+		map[string]string{"encoding": "jsonParsed", "commitment": "confirmed"},
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]TokenAccount, 0, len(r.Value))
+	for _, a := range r.Value {
+		out = append(out, TokenAccount{Pubkey: a.Pubkey, Program: a.Account.Owner, Amount: a.Account.Data.Parsed.Info.TokenAmount.Amount})
+	}
+	return out, nil
+}
+
+func (c *RPC) LatestBlockhash(ctx context.Context) (string, error) {
+	r, err := call[struct {
+		Value struct {
+			Blockhash string `json:"blockhash"`
+		} `json:"value"`
+	}](ctx, c.URL, "getLatestBlockhash", []any{map[string]string{"commitment": "confirmed"}})
+	return r.Value.Blockhash, err
+}
+
+func (c *RPC) SendTransaction(ctx context.Context, b64 string) (string, error) {
+	return call[string](ctx, c.URL, "sendTransaction", []any{b64,
+		map[string]string{"encoding": "base64", "preflightCommitment": "confirmed"}})
+}
+
+// SignatureConfirmed: (true, nil) bila confirmed/finalized; error bila transaksi gagal on-chain.
+func (c *RPC) SignatureConfirmed(ctx context.Context, sig string) (bool, error) {
+	r, err := call[struct {
+		Value []*struct {
+			ConfirmationStatus string `json:"confirmationStatus"`
+			Err                any    `json:"err"`
+		} `json:"value"`
+	}](ctx, c.URL, "getSignatureStatuses", []any{[]string{sig}})
+	if err != nil || len(r.Value) == 0 || r.Value[0] == nil {
+		return false, err
+	}
+	if r.Value[0].Err != nil {
+		return false, fmt.Errorf("transaksi gagal on-chain: %v", r.Value[0].Err)
+	}
+	s := r.Value[0].ConfirmationStatus
+	return s == "confirmed" || s == "finalized", nil
 }

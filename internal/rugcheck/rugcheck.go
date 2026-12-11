@@ -54,10 +54,17 @@ type Report struct {
 	TopHolders            []Holder `json:"topHolders"`
 	GraphInsidersDetected *int     `json:"graphInsidersDetected"`
 	Markets               []struct {
-		LP *struct {
+		Pubkey json.RawMessage `json:"pubkey"`
+		LiqA   json.RawMessage `json:"liquidityAAccount"`
+		LiqB   json.RawMessage `json:"liquidityBAccount"`
+		LP     *struct {
 			LPLockedPct float64 `json:"lpLockedPct"`
 		} `json:"lp"`
 	} `json:"markets"`
+	KnownAccounts map[string]struct {
+		Name string `json:"name"`
+		Type string `json:"type"`
+	} `json:"knownAccounts"`
 
 	// Ketersediaan authority dibedakan antara null (disabled) dan field tidak ada (tidak diketahui).
 	MintKnown, FreezeKnown     bool
@@ -103,19 +110,62 @@ func authority(vals ...json.RawMessage) (known, enabled bool) {
 	return known, false
 }
 
-// Top10Pct menjumlah pct 10 holder teratas; ok=false bila data holder kosong.
-func (r *Report) Top10Pct() (float64, bool) {
-	if len(r.TopHolders) == 0 {
-		return 0, false
+// poolAccounts: alamat yang bukan "whale" — knownAccounts bertipe AMM/LOCKER
+// serta akun market (pubkey, liquidityA/BAccount, berupa string atau objek {pubkey, owner}).
+func (r *Report) poolAccounts() map[string]bool {
+	ex := map[string]bool{}
+	for addr, k := range r.KnownAccounts {
+		if t := strings.ToUpper(k.Type); t == "AMM" || t == "LOCKER" {
+			ex[addr] = true
+		}
 	}
-	sum := 0.0
-	for i, h := range r.TopHolders {
-		if i == 10 {
-			break
+	add := func(raw json.RawMessage) {
+		var str string
+		if json.Unmarshal(raw, &str) == nil && str != "" {
+			ex[str] = true
+			return
+		}
+		var obj struct {
+			Pubkey string `json:"pubkey"`
+			Owner  string `json:"owner"`
+		}
+		if json.Unmarshal(raw, &obj) == nil {
+			if obj.Pubkey != "" {
+				ex[obj.Pubkey] = true
+			}
+			if obj.Owner != "" {
+				ex[obj.Owner] = true
+			}
+		}
+	}
+	for _, m := range r.Markets {
+		add(m.Pubkey)
+		add(m.LiqA)
+		add(m.LiqB)
+	}
+	return ex
+}
+
+// Top10Pct menjumlah pct 10 holder teratas SETELAH mengecualikan akun pool/AMM/locker.
+// excluded = jumlah holder yang dikecualikan. ok=false bila tidak ada data holder.
+func (r *Report) Top10Pct() (sum float64, excluded int, ok bool) {
+	if len(r.TopHolders) == 0 {
+		return 0, 0, false
+	}
+	ex := r.poolAccounts()
+	n := 0
+	for _, h := range r.TopHolders {
+		if ex[h.Owner] || ex[h.Address] {
+			excluded++
+			continue
+		}
+		if n == 10 {
+			continue
 		}
 		sum += h.Pct
+		n++
 	}
-	return sum, true
+	return sum, excluded, true
 }
 
 // LPLockedPct mengambil nilai terbesar di antara market; ok=false bila tidak ada data LP.

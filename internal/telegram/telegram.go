@@ -209,5 +209,6 @@ func Help() string {
 		"/sellall – jual semua posisi\n",
 		"/config – ubah konfigurasi filter & risiko\n",
 		"/wallet – kelola wallet (import, aktifkan, hapus)\n",
+		"/stats [dry|live] – statistik trade per umur entry & stage\n",
 		"/cancel – batalkan input yang sedang ditunggu")
 }

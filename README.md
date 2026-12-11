@@ -28,6 +28,12 @@ Tombol menetap di footer chat: **Status, Posisi, Trades, Pause, Resume, Jual Sem
 
 **TP/SL** dihitung dari jumlah SOL yang di-swap, bukan dari total SOL keluar (yang ikut memuat rent token account ±0,00204 SOL dan fee). PnL bersih tetap ditampilkan di notifikasi jual.
 
+**Top 10 holder** dihitung *ex-pool*: holder yang tercatat di `knownAccounts` RugCheck bertipe `AMM`/`LOCKER`, serta akun market (pubkey, liquidityA/BAccount), tidak dihitung sebagai whale.
+
+**Tutup token account** (`CLOSE_TOKEN_ACCOUNT`, live): setelah jual, token account yang saldonya 0 ditutup (instruksi SPL `CloseAccount`, Token & Token-2022) sehingga rent kembali ke wallet; refund ditambahkan ke PnL bersih. Proses ini berjalan setelah swap jual selesai & notifikasinya terkirim, tetapi transaksi berikutnya menunggu sampai close selesai (umumnya beberapa detik, maks ±15 detik) agar perhitungan saldo tidak tercampur.
+
+**📐 Statistik** (`/stats`): win rate, rata-rata PnL harga, puncak & titik terendah selama hold, dan PnL bersih, dikelompokkan per umur token saat entry dan per stage. Data dicatat untuk trade baru (dry & live).
+
 **👛 Wallet**: import wallet dengan format `<nama> <private_key_base58>`. Pesan berisi private key langsung dihapus dari chat. Key disimpan terenkripsi AES-256-GCM di `data/wallets.json` dengan kunci dari `WALLET_ENC_KEY`. Wallet dari `WALLET_PRIVATE_KEY` (jika ada) tampil sebagai `env` dan tidak bisa dihapus dari Telegram.
 - Pembelian baru memakai wallet aktif.
 - Posisi terbuka selalu dijual dari wallet yang membelinya (posisi lama sebelum update ini = wallet `env`).

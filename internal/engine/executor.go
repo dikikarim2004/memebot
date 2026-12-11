@@ -157,3 +157,78 @@ func (l *LiveExecutor) Sell(ctx context.Context, wallet, mint, _ string) (uint64
 }
 
 var ErrNoBalance = errors.New("saldo token 0")
+
+// AccountCloser: executor yang bisa menutup token account kosong (hanya live).
+type AccountCloser interface {
+	CloseEmpty(ctx context.Context, wallet, mint string) (refund uint64, sig string, err error)
+}
+
+// CloseEmpty menutup token account kosong untuk mint ini agar rent kembali ke wallet.
+// Dipanggil setelah jual selesai; refund = kenaikan saldo SOL setelah transaksi confirmed.
+func (l *LiveExecutor) CloseEmpty(ctx context.Context, wallet, mint string) (uint64, string, error) {
+	if wallet == "" {
+		wallet = l.Wallets.EnvPub()
+	}
+	w := l.Wallets.Get(wallet)
+	if w == nil {
+		return 0, "", errors.New("wallet tidak ditemukan: " + wallet)
+	}
+	var empty []solana.TokenAccount
+	for i := 0; i < 3; i++ { // RPC bisa sesaat tertinggal setelah swap jual
+		accts, err := l.RPC.GetTokenAccounts(ctx, w.Pub, mint)
+		if err != nil {
+			return 0, "", err
+		}
+		empty = empty[:0]
+		nonEmpty := 0
+		for _, a := range accts {
+			if a.Amount == "0" {
+				empty = append(empty, a)
+			} else {
+				nonEmpty++
+			}
+		}
+		if nonEmpty == 0 {
+			if len(empty) == 0 {
+				return 0, "", nil
+			}
+			return l.closeAccounts(ctx, w, empty)
+		}
+		time.Sleep(time.Second)
+	}
+	return 0, "", errors.New("token account masih berisi saldo, tidak ditutup")
+}
+
+func (l *LiveExecutor) closeAccounts(ctx context.Context, w *solana.Wallet, accts []solana.TokenAccount) (uint64, string, error) {
+	before, err := l.RPC.GetBalance(ctx, w.Pub)
+	if err != nil {
+		return 0, "", err
+	}
+	bh, err := l.RPC.LatestBlockhash(ctx)
+	if err != nil {
+		return 0, "", err
+	}
+	tx, err := w.BuildCloseAccountsTx(bh, accts)
+	if err != nil {
+		return 0, "", err
+	}
+	sig, err := l.RPC.SendTransaction(ctx, tx)
+	if err != nil {
+		return 0, "", err
+	}
+	for i := 0; i < 15; i++ {
+		time.Sleep(time.Second)
+		ok, err := l.RPC.SignatureConfirmed(ctx, sig)
+		if err != nil {
+			return 0, sig, err
+		}
+		if ok {
+			after, err := l.RPC.GetBalance(ctx, w.Pub)
+			if err == nil && after > before {
+				return after - before, sig, nil
+			}
+			return 0, sig, nil
+		}
+	}
+	return 0, sig, errors.New("belum confirmed dalam 15 detik: " + sig)
+}

@@ -304,6 +304,8 @@ var Editable = []Field{
 		get: func(c *Config) any { return c.StopLossPct }, set: func(c *Config, v any) { c.StopLossPct = v.(float64) }},
 	{Key: "STOP_LOSS_ENABLED", Label: "Stop loss aktif", Kind: KBool,
 		get: func(c *Config) any { return c.StopLossEnabled }, set: func(c *Config, v any) { c.StopLossEnabled = v.(bool) }},
+	{Key: "CLOSE_TOKEN_ACCOUNT", Label: "Tutup token account", Kind: KBool,
+		get: func(c *Config) any { return c.CloseTokenAccount }, set: func(c *Config, v any) { c.CloseTokenAccount = v.(bool) }},
 	{Key: "MAX_HOLD_DURATION", Label: "Max lama hold", Kind: KDur, Hint: "2h",
 		get: func(c *Config) any { return c.MaxHoldDuration }, set: func(c *Config, v any) { c.MaxHoldDuration = v.(time.Duration) }},
 	{Key: "DAILY_MAX_LOSS_SOL", Label: "Max rugi harian (SOL)", Kind: KFloat, Hint: "0.1",

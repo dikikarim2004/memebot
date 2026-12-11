@@ -42,7 +42,7 @@ func TestReportParsing(t *testing.T) {
 		if r.MintKnown != c.mintKnown || r.MintEnabled != c.mintOn || r.FreezeKnown != c.frzKnown || r.FreezeEnabled != c.frzOn {
 			t.Fatalf("%s authority salah: %+v", c.name, r)
 		}
-		top, ok := r.Top10Pct()
+		top, _, ok := r.Top10Pct()
 		if top != c.top || ok != c.topOK {
 			t.Fatalf("%s top10 %v %v", c.name, top, ok)
 		}
@@ -58,7 +58,27 @@ func TestTop10OnlyFirstTen(t *testing.T) {
 	for i := 0; i < 15; i++ {
 		r.TopHolders = append(r.TopHolders, Holder{Pct: 1})
 	}
-	if v, _ := r.Top10Pct(); v != 10 {
+	if v, _, _ := r.Top10Pct(); v != 10 {
 		t.Fatal(v)
+	}
+}
+
+func TestTop10ExcludesPools(t *testing.T) {
+	body := `{"topHolders":[
+	  {"address":"ATA_POOL","owner":"POOL_AUTH","pct":40},
+	  {"address":"VAULT_B","owner":"X","pct":20},
+	  {"address":"LOCK_ATA","owner":"LOCKER1","pct":10},
+	  {"address":"w1","owner":"o1","pct":3},{"address":"w2","owner":"o2","pct":2}],
+	 "knownAccounts":{"POOL_AUTH":{"name":"Pump Fun AMM","type":"AMM"},"LOCKER1":{"name":"Locker","type":"LOCKER"},"o2":{"name":"Creator","type":"CREATOR"}},
+	 "markets":[{"pubkey":"MKT","liquidityAAccount":{"pubkey":"VAULT_A","owner":"Q"},"liquidityBAccount":"VAULT_B","lp":{"lpLockedPct":100}}]}`
+	srv := serve(body)
+	defer srv.Close()
+	r, err := (&Client{BaseURL: srv.URL}).Report(context.Background(), "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum, ex, ok := r.Top10Pct()
+	if !ok || sum != 5 || ex != 3 {
+		t.Fatalf("harus 5%% dengan 3 akun dikecualikan (AMM, vault market, locker); dapat %v %d", sum, ex)
 	}
 }

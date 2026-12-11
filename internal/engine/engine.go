@@ -230,8 +230,8 @@ func (e *Engine) vet(ctx context.Context, mint string) (string, bool) {
 		fails = append(fails, "freeze authority "+authTxt(rc.FreezeKnown, rc.FreezeEnabled)+" (wajib disabled)")
 	}
 
-	if top, ok := rc.Top10Pct(); ok {
-		metrics = append(metrics, fmt.Sprintf("Top 10 %.2f%%", top))
+	if top, excl, ok := rc.Top10Pct(); ok {
+		metrics = append(metrics, fmt.Sprintf("Top 10 %.2f%% (ex-pool, %d akun pool dikecualikan)", top, excl))
 		if c.MaxTop10HolderPct < 100 && top > c.MaxTop10HolderPct {
 			fails = append(fails, fmt.Sprintf("top-10 holders own %.2f%% (maximum %.0f%%)", top, c.MaxTop10HolderPct))
 		}
@@ -325,6 +325,7 @@ func (e *Engine) open(ctx context.Context, t gmgn.Token, st dexscreener.Stats, w
 		s.Positions[t.Address] = &store.Position{
 			Mint: t.Address, Symbol: t.Symbol, Mode: ex.Name(), Wallet: wallet, CostLamports: cost,
 			SwapLamports: swapIn, TokenAmount: amount, OpenedAt: time.Now(), BuySig: sig, LastValue: swapIn,
+			EntryAgeMin: st.Age.Minutes(), Stage: t.Stage, EntryLiqUSD: st.LiquidityUSD, EntryVol5m: st.Volume5mUSD,
 		}
 		s.Cooldown[t.Address] = time.Now().Add(e.cfg().CooldownPerToken)
 	})
@@ -361,12 +362,18 @@ func (e *Engine) monitor(ctx context.Context) {
 				}
 			} else {
 				v, _ := o.OutAmountUint()
+				pnl := 100 * (float64(v)/float64(p.Basis()) - 1) // basis = SOL yang di-swap
 				e.Store.Update(func(s *store.State) {
 					if sp := s.Positions[p.Mint]; sp != nil {
 						sp.LastValue, sp.LastCheck = v, time.Now()
+						if pnl > sp.PeakPct {
+							sp.PeakPct = pnl
+						}
+						if pnl < sp.TroughPct {
+							sp.TroughPct = pnl
+						}
 					}
 				})
-				pnl := 100 * (float64(v)/float64(p.Basis()) - 1) // basis = SOL yang di-swap
 				switch {
 				case pnl >= e.cfg().TakeProfitPct:
 					reason = fmt.Sprintf("take profit %.1f%%", pnl)
@@ -429,21 +436,45 @@ func (e *Engine) Close(ctx context.Context, mint, reason string) error {
 	}
 
 	pnl := int64(proceeds) - int64(p.CostLamports)
+	pricePct := 100 * (float64(proceeds)/float64(p.Basis()) - 1)
+	closedAt := time.Now()
 	e.Store.Update(func(s *store.State) {
 		delete(s.Positions, mint)
 		s.Trades = append(s.Trades, store.Trade{
 			Mint: p.Mint, Symbol: p.Symbol, Mode: p.Mode, Wallet: p.Wallet, Cost: p.CostLamports, Proceeds: proceeds,
-			PnLLamports: pnl, Reason: reason, OpenedAt: p.OpenedAt, ClosedAt: time.Now(), SellSig: sig,
+			PnLLamports: pnl, Reason: reason, OpenedAt: p.OpenedAt, ClosedAt: closedAt, SellSig: sig,
+			SwapIn: p.Basis(), PricePct: pricePct, EntryAgeMin: p.EntryAgeMin, Stage: p.Stage,
+			EntryLiqUSD: p.EntryLiqUSD, EntryVol5m: p.EntryVol5m, PeakPct: p.PeakPct, TroughPct: p.TroughPct,
 		})
 	})
 	icon := "🔴"
 	if pnl > 0 {
 		icon = "✅"
 	}
-	pricePct := 100 * (float64(proceeds)/float64(p.Basis()) - 1)
 	e.Notify(fmt.Sprintf("%s JUAL [%s] %s\nAlasan: %s\nSwap: %s SOL → Hasil: %s SOL (%+.1f%%)\nPnL bersih (incl. fee & rent): %+.4f SOL dari total keluar %s SOL\nTx: %s",
 		icon, strings.ToUpper(p.Mode), p.Symbol, reason, sol(p.Basis()), sol(proceeds), pricePct,
 		float64(pnl)/1e9, sol(p.CostLamports), sig))
+
+	// Tutup token account kosong (hanya live). Dijalankan setelah notifikasi jual,
+	// masih di bawah tradeMu agar perhitungan saldo transaksi berikutnya tidak tercampur refund rent.
+	if closer, ok := ex.(AccountCloser); ok && e.cfg().CloseTokenAccount {
+		refund, csig, cerr := closer.CloseEmpty(ctx, p.Wallet, p.Mint)
+		if refund > 0 {
+			e.Store.Update(func(s *store.State) {
+				for i := len(s.Trades) - 1; i >= 0; i-- {
+					if t := &s.Trades[i]; t.Mint == p.Mint && t.ClosedAt.Equal(closedAt) {
+						t.RentRefund, t.CloseSig = refund, csig
+						t.PnLLamports += int64(refund)
+						break
+					}
+				}
+			})
+			e.Notify(fmt.Sprintf("♻️ Token account %s ditutup, rent kembali +%s SOL\nPnL bersih setelah refund: %+.4f SOL\nTx: %s",
+				p.Symbol, sol(refund), float64(pnl+int64(refund))/1e9, csig))
+		} else if cerr != nil {
+			e.Notify(fmt.Sprintf("⚠️ Gagal menutup token account %s: %v", p.Symbol, cerr))
+		}
+	}
 	return nil
 }
 

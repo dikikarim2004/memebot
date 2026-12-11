@@ -188,3 +188,64 @@ func TestStopLossDisabled(t *testing.T) {
 		t.Fatalf("SL aktif harus menjual: %v", *msgs)
 	}
 }
+
+func TestTradeStats(t *testing.T) {
+	tr := []store.Trade{
+		{Mode: "dry", SwapIn: 1, PricePct: 10, EntryAgeMin: 12, Stage: "completed", PeakPct: 15, TroughPct: -2, PnLLamports: 1e6},
+		{Mode: "dry", SwapIn: 1, PricePct: -20, EntryAgeMin: 45, Stage: "completed", PeakPct: 1, TroughPct: -25, PnLLamports: -2e6},
+		{Mode: "live", SwapIn: 1, PricePct: 5, EntryAgeMin: 200, PnLLamports: 0},
+		{Mode: "dry", PnLLamports: 5}, // lama
+	}
+	s := TradeStats(tr, "dry")
+	for _, w := range []string{"Semua: 2 trade | win 50%", "<15m: 1 trade | win 100% | rata² harga +10.0%", "30–60m: 1 trade | win 0%", "completed: 2 trade", "(1 trade lama", "≥3j: -"} {
+		if !strings.Contains(s, w) {
+			t.Fatalf("tidak memuat %q:\n%s", w, s)
+		}
+	}
+	if !strings.Contains(TradeStats(tr, ""), "trending: 1 trade") {
+		t.Fatal("stage kosong harus = trending")
+	}
+}
+
+type fakeLive struct{ refund uint64 }
+
+func (f *fakeLive) Name() string { return "live" }
+func (f *fakeLive) Buy(context.Context, string, uint64) (string, uint64, string, string, error) {
+	return "", 0, "", "", nil
+}
+func (f *fakeLive) Sell(context.Context, string, string, string) (uint64, string, error) {
+	return 960_000, "SELL", nil
+}
+func (f *fakeLive) CloseEmpty(context.Context, string, string) (uint64, string, error) {
+	return f.refund, "CLOSE", nil
+}
+
+func TestCloseRefundsRentIntoPnL(t *testing.T) {
+	e, msgs := newEngine(t, "http://127.0.0.1:1", func(c *config.Config) { c.CloseTokenAccount = true })
+	e.Live = &fakeLive{refund: 2_039_280}
+	e.Store.Update(func(s *store.State) {
+		s.Positions["M"] = &store.Position{Mint: "M", Symbol: "SC", Mode: "live", CostLamports: 3_300_000,
+			SwapLamports: 1_000_000, TokenAmount: "1", OpenedAt: time.Now(), EntryAgeMin: 12, Stage: "completed", PeakPct: 7}
+	})
+	if err := e.Close(context.Background(), "M", "take profit"); err != nil {
+		t.Fatal(err)
+	}
+	var tr store.Trade
+	e.Store.View(func(s *store.State) { tr = s.Trades[0] })
+	// 960000 + 2039280 - 3300000 = -300720
+	if tr.PnLLamports != -300_720 || tr.RentRefund != 2_039_280 || tr.CloseSig != "CLOSE" || tr.EntryAgeMin != 12 || tr.PeakPct != 7 || tr.SwapIn != 1_000_000 {
+		t.Fatalf("trade salah: %+v", tr)
+	}
+	if len(*msgs) != 2 || !strings.Contains((*msgs)[1], "rent kembali +0.0020 SOL") {
+		t.Fatalf("notifikasi: %v", *msgs)
+	}
+	// toggle off -> tidak menutup
+	e.Conf.Set("CLOSE_TOKEN_ACCOUNT", "false")
+	e.Store.Update(func(s *store.State) {
+		s.Positions["N"] = &store.Position{Mint: "N", Mode: "live", CostLamports: 1, SwapLamports: 1, OpenedAt: time.Now()}
+	})
+	e.Close(context.Background(), "N", "x")
+	if len(*msgs) != 3 {
+		t.Fatalf("tidak boleh ada notifikasi close: %v", *msgs)
+	}
+}

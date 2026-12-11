@@ -28,18 +28,20 @@ const (
 	bConfig  = "⚙️ Konfigurasi"
 	bWallet  = "👛 Wallet"
 	bHelp    = "❓ Bantuan"
+	bStats   = "📐 Statistik"
 )
 
 var buttonCmd = map[string]string{
 	bStatus: "/status", bPos: "/positions", bTrades: "/trades", bPause: "/pause", bResume: "/resume",
-	bSellAll: "/sellall", bConfig: "/config", bWallet: "/wallet", bHelp: "/help",
+	bSellAll: "/sellall", bConfig: "/config", bWallet: "/wallet", bHelp: "/help", bStats: "/stats",
 }
 
 func mainKeyboard() map[string]any {
 	return telegram.ReplyKeyboard([][]string{
 		{bStatus, bPos, bTrades},
 		{bPause, bResume, bSellAll},
-		{bConfig, bWallet, bHelp},
+		{bConfig, bWallet, bStats},
+		{bHelp},
 	})
 }
 
@@ -134,6 +136,12 @@ func (a *admin) command(cmd string, args []string) {
 		}
 		a.tg.SendMarkup(fmt.Sprintf("Jual SEMUA %d posisi sekarang?", n), telegram.Inline(
 			[]telegram.Btn{{Text: "✅ Ya, jual semua", Data: "sellall:yes"}, {Text: "✖️ Batal", Data: "cancel"}}))
+	case "/stats":
+		mode := ""
+		if len(args) == 1 && (args[0] == "dry" || args[0] == "live") {
+			mode = args[0]
+		}
+		a.tg.SendMarkup(a.statsText(mode), statsMarkup())
 	case "/config":
 		a.tg.SendMarkup(a.configText(), a.configMarkup())
 	case "/wallet":
@@ -182,6 +190,13 @@ func (a *admin) onCallback(cb telegram.Callback) {
 			return
 		}
 		a.configCallback(cb, parts[1])
+	case "stats":
+		mode := ""
+		if len(parts) > 1 && parts[1] != "all" {
+			mode = parts[1]
+		}
+		a.tg.AnswerCallback(cb.ID, "")
+		a.tg.Edit(cb.MsgID, a.statsText(mode), statsMarkup())
 	case "cfgmode":
 		a.confirmLive(cb)
 	case "stg":
@@ -592,4 +607,17 @@ func (a *admin) stageCallback(cb telegram.Callback, st string) {
 	}
 	a.tg.AnswerCallback(cb.ID, "Tersimpan")
 	a.tg.Edit(cb.MsgID, a.stageText(), a.stageMarkup())
+}
+
+// ---------------- statistik ----------------
+
+func (a *admin) statsText(mode string) string {
+	var txt string
+	a.st.View(func(s *store.State) { txt = engine.TradeStats(s.Trades, mode) })
+	return txt
+}
+
+func statsMarkup() map[string]any {
+	return telegram.Inline([]telegram.Btn{
+		{Text: "Semua", Data: "stats:all"}, {Text: "DRY", Data: "stats:dry"}, {Text: "LIVE", Data: "stats:live"}})
 }

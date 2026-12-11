@@ -9,7 +9,7 @@ import (
 func base() *Config {
 	return &Config{SOLPerPositionLamports: 20_000_000, MaxOpenPositions: 3, TakeProfitPct: 50, StopLossPct: 25,
 		MaxHoldDuration: 2 * time.Hour, DailyMaxLossSOL: 0.1, MinAgeMinutes: 10, MaxAgeMinutes: 1440,
-		MinSOLReserveLamports: 20_000_000, RejectDangerRisk: true, StopLossEnabled: true}
+		MinSOLReserveLamports: 20_000_000, RejectDangerRisk: true, StopLossEnabled: true, CloseTokenAccount: true}
 }
 
 func TestHolderSetPersistReset(t *testing.T) {

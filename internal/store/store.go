@@ -25,6 +25,14 @@ type Position struct {
 	SellFailures  int       `json:"sell_failures"`
 	SellBlocked   bool      `json:"sell_blocked"`
 	PendingReason string    `json:"pending_reason,omitempty"`
+
+	// Data analisis (posisi lama tidak memilikinya)
+	EntryAgeMin float64 `json:"entry_age_min,omitempty"`
+	Stage       string  `json:"stage,omitempty"`
+	EntryLiqUSD float64 `json:"entry_liq_usd,omitempty"`
+	EntryVol5m  float64 `json:"entry_vol5m_usd,omitempty"`
+	PeakPct     float64 `json:"peak_pct,omitempty"`   // PnL harga tertinggi selama hold
+	TroughPct   float64 `json:"trough_pct,omitempty"` // PnL harga terendah selama hold
 }
 
 // Basis: dasar perhitungan TP/SL = SOL yang di-swap, tanpa fee & rent token account.
@@ -48,6 +56,17 @@ type Trade struct {
 	OpenedAt    time.Time `json:"opened_at"`
 	ClosedAt    time.Time `json:"closed_at"`
 	SellSig     string    `json:"sell_sig,omitempty"`
+	RentRefund  uint64    `json:"rent_refund_lamports,omitempty"`
+	CloseSig    string    `json:"close_sig,omitempty"`
+
+	SwapIn      uint64  `json:"swap_lamports,omitempty"`
+	PricePct    float64 `json:"price_pct,omitempty"`
+	EntryAgeMin float64 `json:"entry_age_min,omitempty"`
+	Stage       string  `json:"stage,omitempty"`
+	EntryLiqUSD float64 `json:"entry_liq_usd,omitempty"`
+	EntryVol5m  float64 `json:"entry_vol5m_usd,omitempty"`
+	PeakPct     float64 `json:"peak_pct,omitempty"`
+	TroughPct   float64 `json:"trough_pct,omitempty"`
 }
 
 type State struct {

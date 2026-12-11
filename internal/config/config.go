@@ -58,6 +58,7 @@ type Config struct {
 	TakeProfitPct          float64
 	StopLossPct            float64
 	StopLossEnabled        bool // false = posisi tidak dijual saat menyentuh stop loss
+	CloseTokenAccount      bool // tutup token account kosong setelah jual (rent kembali)
 	MaxHoldDuration        time.Duration
 	DailyMaxLossSOL        float64
 	MinSOLReserveLamports  uint64
@@ -142,6 +143,7 @@ func Load() (*Config, error) {
 	c.TakeProfitPct = num("TAKE_PROFIT_PCT", "50")
 	c.StopLossPct = num("STOP_LOSS_PCT", "25")
 	c.StopLossEnabled = get("STOP_LOSS_ENABLED", "true") == "true"
+	c.CloseTokenAccount = get("CLOSE_TOKEN_ACCOUNT", "true") == "true"
 	c.MaxHoldDuration = dur("MAX_HOLD_DURATION", "2h")
 	c.DailyMaxLossSOL = num("DAILY_MAX_LOSS_SOL", "0.1")
 	c.MinSOLReserveLamports = uint64(num("MIN_SOL_RESERVE", "0.02") * 1e9)
